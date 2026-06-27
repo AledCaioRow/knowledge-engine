@@ -113,10 +113,13 @@ pub async fn ingest_file(
     let validation_report = validate_metadata_against_definition(&metadata, &effective_schema);
 
     if !validation_report.is_valid() {
-        return Err(AppError::BadRequest(format!(
-            "metadata failed validation: {:?}",
-            validation_report.hard_errors
-        )));
+        return Err(AppError::Unprocessable {
+            message: "metadata failed validation against the node definition".to_string(),
+            details: Some(json!({
+                "hard_errors": validation_report.hard_errors,
+                "amber_warnings": validation_report.amber_warnings,
+            })),
+        });
     }
 
     let node_id = Ulid::new().to_string();

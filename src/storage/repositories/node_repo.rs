@@ -160,6 +160,107 @@ impl NodeRepository {
 
         row.map(row_to_node).transpose()
     }
+
+    /// List nodes most-recently-created first. `limit` is capped by the caller.
+    pub async fn list_nodes(&self, limit: i64, offset: i64) -> Result<Vec<Node>, NodeRepoError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+              id,
+              node_kind,
+              definition_id,
+              definition_version,
+              source_type,
+              title,
+              content_hash,
+              uri,
+              connector,
+              mime,
+              schema_overlay,
+              metadata,
+              extraction_status,
+              extraction_strategy,
+              extracted_text,
+              extraction_error,
+              retry_count,
+              last_retried_at,
+              extracted_at,
+              extract_signature,
+              created_at,
+              updated_at,
+              last_synced_at
+            FROM nodes
+            ORDER BY created_at DESC, id DESC
+            LIMIT ? OFFSET ?
+            "#,
+        )
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.into_iter().map(row_to_node).collect()
+    }
+
+    /// List nodes reachable through one computed route: a (dimension, value) facet.
+    /// This is the query behind faceted navigation — "format -> pdf", "topic -> retrieval".
+    pub async fn list_nodes_by_facet(
+        &self,
+        dimension: &str,
+        value: &str,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<Node>, NodeRepoError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+              n.id,
+              n.node_kind,
+              n.definition_id,
+              n.definition_version,
+              n.source_type,
+              n.title,
+              n.content_hash,
+              n.uri,
+              n.connector,
+              n.mime,
+              n.schema_overlay,
+              n.metadata,
+              n.extraction_status,
+              n.extraction_strategy,
+              n.extracted_text,
+              n.extraction_error,
+              n.retry_count,
+              n.last_retried_at,
+              n.extracted_at,
+              n.extract_signature,
+              n.created_at,
+              n.updated_at,
+              n.last_synced_at
+            FROM nodes n
+            JOIN node_facets nf ON nf.node_id = n.id
+            JOIN facets f ON f.id = nf.facet_id
+            WHERE f.dimension = ? AND f.value = ?
+            ORDER BY n.created_at DESC, n.id DESC
+            LIMIT ? OFFSET ?
+            "#,
+        )
+        .bind(dimension)
+        .bind(value)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.into_iter().map(row_to_node).collect()
+    }
+
+    pub async fn count_nodes(&self) -> Result<i64, NodeRepoError> {
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM nodes")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(count)
+    }
 }
 
 fn row_to_node(row: sqlx::sqlite::SqliteRow) -> Result<Node, NodeRepoError> {

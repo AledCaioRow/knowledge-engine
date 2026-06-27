@@ -1,5 +1,24 @@
 use crate::model::facet::{DimensionCardinality, Facet, FacetApplyMode, FacetAssignmentOutcome};
+use serde::Serialize;
 use sqlx::{Row, SqlitePool};
+
+/// A facet dimension plus a live count of how many nodes are reachable through each of
+/// its values. This is the data the keyboard-first Navigator renders as a route tree.
+#[derive(Debug, Clone, Serialize)]
+pub struct DimensionTree {
+    pub name: String,
+    pub description: String,
+    pub cardinality: DimensionCardinality,
+    pub facets: Vec<FacetCount>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FacetCount {
+    pub id: String,
+    pub dimension: String,
+    pub value: String,
+    pub node_count: i64,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum FacetRepoError {
@@ -97,6 +116,75 @@ impl FacetRepository {
         .await?;
 
         rows.into_iter().map(row_to_facet).collect()
+    }
+
+    /// Build the full navigation tree: every dimension with its facet values and the
+    /// number of nodes currently reachable through each value.
+    pub async fn navigation_tree(&self) -> Result<Vec<DimensionTree>, FacetRepoError> {
+        let dimension_rows = sqlx::query(
+            r#"
+            SELECT name, description, cardinality
+            FROM dimensions
+            ORDER BY name
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        let facet_rows = sqlx::query(
+            r#"
+            SELECT
+              f.id,
+              f.dimension,
+              f.value,
+              COUNT(nf.node_id) AS node_count
+            FROM facets f
+            LEFT JOIN node_facets nf ON nf.facet_id = f.id
+            GROUP BY f.id, f.dimension, f.value
+            ORDER BY f.dimension, f.value
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut facets_by_dimension: std::collections::BTreeMap<String, Vec<FacetCount>> =
+            std::collections::BTreeMap::new();
+
+        for row in facet_rows {
+            let dimension: String = row.get("dimension");
+            facets_by_dimension
+                .entry(dimension.clone())
+                .or_default()
+                .push(FacetCount {
+                    id: row.get("id"),
+                    dimension,
+                    value: row.get("value"),
+                    node_count: row.get("node_count"),
+                });
+        }
+
+        let mut tree = Vec::with_capacity(dimension_rows.len());
+
+        for row in dimension_rows {
+            let name: String = row.get("name");
+            let cardinality_raw: String = row.get("cardinality");
+            let cardinality = match cardinality_raw.as_str() {
+                "single" => DimensionCardinality::Single,
+                "multi" => DimensionCardinality::Multi,
+                _ => return Err(FacetRepoError::InvalidDimensionCardinality(cardinality_raw)),
+            };
+
+            let facets = facets_by_dimension.remove(&name).unwrap_or_default();
+
+            tree.push(DimensionTree {
+                name,
+                description: row.get("description"),
+                cardinality,
+                facets,
+            });
+        }
+
+        Ok(tree)
     }
 
     pub async fn apply_facet(
