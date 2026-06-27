@@ -28,6 +28,14 @@ pub struct Definition {
     pub name: String,
     pub parent: Option<DefinitionKey>,
     pub field_schema: FieldSchema,
+    pub default_facets: Vec<DefinitionDefaultFacet>,
+    pub extraction_strategy: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DefinitionDefaultFacet {
+    pub dimension: String,
+    pub value: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

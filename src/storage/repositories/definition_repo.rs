@@ -1,4 +1,4 @@
-use crate::model::definition::{Definition, DefinitionKey, FieldSchema};
+use crate::model::definition::{Definition, DefinitionDefaultFacet, DefinitionKey, FieldSchema};
 use sqlx::{Row, SqlitePool};
 
 #[derive(Debug, thiserror::Error)]
@@ -8,6 +8,13 @@ pub enum DefinitionRepoError {
 
     #[error("invalid field_schema JSON for {definition}: {source}")]
     InvalidFieldSchema {
+        definition: DefinitionKey,
+        #[source]
+        source: serde_json::Error,
+    },
+
+    #[error("invalid default_facets JSON for {definition}: {source}")]
+    InvalidDefaultFacets {
         definition: DefinitionKey,
         #[source]
         source: serde_json::Error,
@@ -36,7 +43,9 @@ impl DefinitionRepository {
               name,
               parent_definition_id,
               parent_definition_version,
-              field_schema
+              field_schema,
+              default_facets,
+              extraction_strategy
             FROM definitions
             WHERE id = ? AND version = ?
             "#,
@@ -58,7 +67,9 @@ impl DefinitionRepository {
               name,
               parent_definition_id,
               parent_definition_version,
-              field_schema
+              field_schema,
+              default_facets,
+              extraction_strategy
             FROM definitions
             ORDER BY id, version
             "#,
@@ -77,6 +88,8 @@ fn row_to_definition(row: sqlx::sqlite::SqliteRow) -> Result<Definition, Definit
     let parent_definition_id: Option<String> = row.get("parent_definition_id");
     let parent_definition_version: Option<i64> = row.get("parent_definition_version");
     let field_schema_raw: String = row.get("field_schema");
+    let default_facets_raw: String = row.get("default_facets");
+    let extraction_strategy: Option<String> = row.get("extraction_strategy");
 
     let key = DefinitionKey::new(id, version);
 
@@ -95,11 +108,19 @@ fn row_to_definition(row: sqlx::sqlite::SqliteRow) -> Result<Definition, Definit
             }
         })?;
 
+    let default_facets = serde_json::from_str::<Vec<DefinitionDefaultFacet>>(&default_facets_raw)
+        .map_err(|source| DefinitionRepoError::InvalidDefaultFacets {
+        definition: key.clone(),
+        source,
+    })?;
+
     Ok(Definition {
         key,
         name,
         parent,
         field_schema,
+        default_facets,
+        extraction_strategy,
     })
 }
 
@@ -121,6 +142,8 @@ mod tests {
               parent_definition_id TEXT,
               parent_definition_version INTEGER,
               field_schema TEXT NOT NULL,
+              default_facets TEXT NOT NULL DEFAULT '[]',
+              extraction_strategy TEXT,
               PRIMARY KEY (id, version)
             );
             "#,
@@ -133,18 +156,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_definition_loads_definition_and_parent() {
+    async fn get_definition_loads_definition_parent_facets_and_extraction() {
         let pool = test_pool().await;
 
         sqlx::query(
             r#"
             INSERT INTO definitions
-            (id, version, name, parent_definition_id, parent_definition_version, field_schema)
+            (id, version, name, parent_definition_id, parent_definition_version, field_schema, default_facets, extraction_strategy)
             VALUES
             ('invoice', 1, 'invoice', NULL, NULL,
-             '{"fields":{"vendor":{"type":"string","required":true}}}'),
-            ('freelance_invoice', 1, 'freelance_invoice', 'invoice', 1,
-             '{"fields":{"project":{"type":"string","required":false}}}');
+             '{"fields":{"vendor":{"type":"string","required":true}}}',
+             '[]',
+             NULL),
+            ('plain_text', 1, 'plain_text', 'invoice', 1,
+             '{"fields":{"body":{"type":"string","required":false}}}',
+             '[{"dimension":"source","value":"local"},{"dimension":"format","value":"text"}]',
+             'plain_text');
             "#,
         )
         .execute(&pool)
@@ -154,17 +181,21 @@ mod tests {
         let repo = DefinitionRepository::new(pool);
 
         let loaded = repo
-            .get_definition(&DefinitionKey::new("freelance_invoice", 1))
+            .get_definition(&DefinitionKey::new("plain_text", 1))
             .await
             .unwrap()
             .unwrap();
 
-        assert_eq!(loaded.key, DefinitionKey::new("freelance_invoice", 1));
+        assert_eq!(loaded.key, DefinitionKey::new("plain_text", 1));
         assert_eq!(loaded.parent, Some(DefinitionKey::new("invoice", 1)));
         assert_eq!(
-            loaded.field_schema.fields["project"].field_type,
+            loaded.field_schema.fields["body"].field_type,
             FieldType::String
         );
+        assert_eq!(loaded.default_facets.len(), 2);
+        assert_eq!(loaded.default_facets[0].dimension, "source");
+        assert_eq!(loaded.default_facets[0].value, "local");
+        assert_eq!(loaded.extraction_strategy, Some("plain_text".to_string()));
     }
 
     #[tokio::test]
@@ -174,10 +205,10 @@ mod tests {
         sqlx::query(
             r#"
             INSERT INTO definitions
-            (id, version, name, parent_definition_id, parent_definition_version, field_schema)
+            (id, version, name, parent_definition_id, parent_definition_version, field_schema, default_facets, extraction_strategy)
             VALUES
-            ('plain_text', 1, 'plain_text', NULL, NULL, '{"fields":{}}'),
-            ('generic_pdf', 1, 'generic_pdf', NULL, NULL, '{"fields":{}}');
+            ('plain_text', 1, 'plain_text', NULL, NULL, '{"fields":{}}', '[]', 'plain_text'),
+            ('generic_pdf', 1, 'generic_pdf', NULL, NULL, '{"fields":{}}', '[]', NULL);
             "#,
         )
         .execute(&pool)
@@ -199,9 +230,9 @@ mod tests {
         sqlx::query(
             r#"
             INSERT INTO definitions
-            (id, version, name, parent_definition_id, parent_definition_version, field_schema)
+            (id, version, name, parent_definition_id, parent_definition_version, field_schema, default_facets, extraction_strategy)
             VALUES
-            ('broken', 1, 'broken', NULL, NULL, '{not valid json}');
+            ('broken', 1, 'broken', NULL, NULL, '{not valid json}', '[]', NULL);
             "#,
         )
         .execute(&pool)
@@ -214,6 +245,33 @@ mod tests {
         assert!(matches!(
             result,
             Err(DefinitionRepoError::InvalidFieldSchema { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn invalid_default_facets_returns_error() {
+        let pool = test_pool().await;
+
+        sqlx::query(
+            r#"
+            INSERT INTO definitions
+            (id, version, name, parent_definition_id, parent_definition_version, field_schema, default_facets, extraction_strategy)
+            VALUES
+            ('broken_facets', 1, 'broken_facets', NULL, NULL, '{"fields":{}}', '{not valid json}', NULL);
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let repo = DefinitionRepository::new(pool);
+        let result = repo
+            .get_definition(&DefinitionKey::new("broken_facets", 1))
+            .await;
+
+        assert!(matches!(
+            result,
+            Err(DefinitionRepoError::InvalidDefaultFacets { .. })
         ));
     }
 }

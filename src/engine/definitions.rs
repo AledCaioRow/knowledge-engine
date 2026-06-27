@@ -294,6 +294,8 @@ mod tests {
             name: id.to_string(),
             parent,
             field_schema,
+            default_facets: Vec::new(),
+            extraction_strategy: None,
         }
     }
 
