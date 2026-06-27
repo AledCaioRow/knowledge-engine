@@ -174,3 +174,44 @@ No fake AI.
 No fake Gmail.
 No fake PDF extraction.
 No UI yet.
+
+---
+
+## Storage support vs extraction support
+
+The engine must separate **storage support** from **extraction support**.
+
+A file type can be storable even if it is not extractable yet.
+
+Rules:
+
+1. Blob storage accepts bytes regardless of file type.
+2. Ingest should not fail just because extraction is unsupported.
+3. Unsupported extraction must use:
+   - `extraction_status = unsupported`
+   - `extracted_text = null`
+   - a clear `extraction_error`
+4. A file can still become a valid node even when extraction is unsupported.
+5. Extraction support can be added later without changing blob storage.
+6. The engine must never fabricate extracted text.
+7. The engine must never pretend unsupported extraction succeeded.
+
+Example:
+
+PDF before PDF extraction exists:
+
+- bytes are stored
+- blob record is created
+- node is created
+- definition is `generic_pdf@v1`
+- facets are applied
+- extraction_status is `unsupported`
+- extracted_text is `null`
+
+This is valid ingest.
+
+Storage asks: "Can we safely keep this thing?"
+
+Extraction asks: "Can we understand content from this thing?"
+
+Those are separate questions.
