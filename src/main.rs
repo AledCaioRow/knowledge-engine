@@ -1,4 +1,8 @@
-use knowledge_engine::{api, config::Config, storage::db::init_db};
+use knowledge_engine::{
+    api::{self, state::AppState},
+    config::Config,
+    storage::{blob_store::LocalBlobStore, db::init_db},
+};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -12,10 +16,17 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("database url: {}", config.database_url);
     tracing::info!("blob dir: {}", config.blob_dir.display());
 
-    let _db_pool = init_db(&config).await?;
+    let db_pool = init_db(&config).await?;
     tracing::info!("database connected and migrations applied");
 
-    let app = api::router();
+    let blob_store = LocalBlobStore::new(config.blob_dir.clone());
+
+    let state = AppState {
+        db_pool,
+        blob_store,
+    };
+
+    let app = api::router(state);
 
     let listener = tokio::net::TcpListener::bind(config.bind_addr).await?;
     axum::serve(listener, app).await?;
