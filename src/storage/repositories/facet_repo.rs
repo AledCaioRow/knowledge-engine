@@ -212,3 +212,221 @@ fn row_to_facet(row: sqlx::sqlite::SqliteRow) -> Result<Facet, FacetRepoError> {
         cardinality,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::SqlitePool;
+
+    async fn test_pool() -> SqlitePool {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+
+        sqlx::query(
+            r#"
+            CREATE TABLE dimensions (
+              name TEXT PRIMARY KEY,
+              description TEXT NOT NULL,
+              cardinality TEXT NOT NULL
+            );
+
+            CREATE TABLE facets (
+              id TEXT PRIMARY KEY,
+              dimension TEXT NOT NULL,
+              value TEXT NOT NULL
+            );
+
+            CREATE TABLE nodes (
+              id TEXT PRIMARY KEY
+            );
+
+            CREATE TABLE node_facets (
+              node_id TEXT NOT NULL,
+              facet_id TEXT NOT NULL,
+              assigned_by TEXT NOT NULL,
+              confidence REAL,
+              assigned_at TEXT NOT NULL,
+              PRIMARY KEY (node_id, facet_id)
+            );
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            r#"
+            INSERT INTO dimensions (name, description, cardinality)
+            VALUES
+            ('status', 'Status', 'single'),
+            ('topic', 'Topic', 'multi');
+
+            INSERT INTO facets (id, dimension, value)
+            VALUES
+            ('facet_status_unpaid', 'status', 'unpaid'),
+            ('facet_status_paid', 'status', 'paid'),
+            ('facet_topic_data', 'topic', 'data'),
+            ('facet_topic_hci', 'topic', 'hci');
+
+            INSERT INTO nodes (id) VALUES ('node_1');
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        pool
+    }
+
+    #[tokio::test]
+    async fn get_facet_by_dimension_value_loads_facet() {
+        let pool = test_pool().await;
+        let repo = FacetRepository::new(pool);
+
+        let facet = repo
+            .get_facet_by_dimension_value("status", "paid")
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(facet.id, "facet_status_paid");
+        assert_eq!(facet.cardinality, DimensionCardinality::Single);
+    }
+
+    #[tokio::test]
+    async fn duplicate_assignment_is_idempotent() {
+        let pool = test_pool().await;
+        let repo = FacetRepository::new(pool.clone());
+
+        let first = repo
+            .apply_facet(
+                "node_1",
+                "facet_topic_data",
+                "user",
+                None,
+                FacetApplyMode::AddOnly,
+            )
+            .await
+            .unwrap();
+
+        let second = repo
+            .apply_facet(
+                "node_1",
+                "facet_topic_data",
+                "user",
+                None,
+                FacetApplyMode::AddOnly,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(first, FacetAssignmentOutcome::Added);
+        assert_eq!(second, FacetAssignmentOutcome::AlreadyPresent);
+
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM node_facets")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+        assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
+    async fn single_dimension_conflict_errors_without_replace() {
+        let pool = test_pool().await;
+        let repo = FacetRepository::new(pool);
+
+        repo.apply_facet(
+            "node_1",
+            "facet_status_unpaid",
+            "user",
+            None,
+            FacetApplyMode::AddOnly,
+        )
+        .await
+        .unwrap();
+
+        let result = repo
+            .apply_facet(
+                "node_1",
+                "facet_status_paid",
+                "user",
+                None,
+                FacetApplyMode::AddOnly,
+            )
+            .await;
+
+        assert!(matches!(
+            result,
+            Err(FacetRepoError::FacetDimensionConflict { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn replace_mode_swaps_single_dimension_value() {
+        let pool = test_pool().await;
+        let repo = FacetRepository::new(pool);
+
+        repo.apply_facet(
+            "node_1",
+            "facet_status_unpaid",
+            "user",
+            None,
+            FacetApplyMode::AddOnly,
+        )
+        .await
+        .unwrap();
+
+        let outcome = repo
+            .apply_facet(
+                "node_1",
+                "facet_status_paid",
+                "user",
+                None,
+                FacetApplyMode::ReplaceWithinDimension,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            outcome,
+            FacetAssignmentOutcome::Replaced {
+                removed_facet_ids: vec!["facet_status_unpaid".to_string()]
+            }
+        );
+
+        let facets = repo.list_node_facets("node_1").await.unwrap();
+
+        assert_eq!(facets.len(), 1);
+        assert_eq!(facets[0].id, "facet_status_paid");
+    }
+
+    #[tokio::test]
+    async fn multi_dimension_allows_multiple_values() {
+        let pool = test_pool().await;
+        let repo = FacetRepository::new(pool);
+
+        repo.apply_facet(
+            "node_1",
+            "facet_topic_data",
+            "user",
+            None,
+            FacetApplyMode::AddOnly,
+        )
+        .await
+        .unwrap();
+
+        repo.apply_facet(
+            "node_1",
+            "facet_topic_hci",
+            "user",
+            None,
+            FacetApplyMode::AddOnly,
+        )
+        .await
+        .unwrap();
+
+        let facets = repo.list_node_facets("node_1").await.unwrap();
+
+        assert_eq!(facets.len(), 2);
+    }
+}
