@@ -1,4 +1,4 @@
-use knowledge_engine::{api, config::Config};
+use knowledge_engine::{api, config::Config, storage::db::init_db};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -11,6 +11,9 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("binding to {}", config.bind_addr);
     tracing::info!("database url: {}", config.database_url);
     tracing::info!("blob dir: {}", config.blob_dir.display());
+
+    let _db_pool = init_db(&config).await?;
+    tracing::info!("database connected and migrations applied");
 
     let app = api::router();
 
