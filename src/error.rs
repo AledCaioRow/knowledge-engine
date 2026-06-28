@@ -6,11 +6,14 @@ use axum::{
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::storage::{
-    blob_store::BlobStoreError,
-    repositories::{
-        blob_repo::BlobRepoError, definition_repo::DefinitionRepoError, facet_repo::FacetRepoError,
-        node_repo::NodeRepoError,
+use crate::{
+    ops::OpsError,
+    storage::{
+        blob_store::BlobStoreError,
+        repositories::{
+            blob_repo::BlobRepoError, definition_repo::DefinitionRepoError,
+            edge_repo::EdgeRepoError, facet_repo::FacetRepoError, node_repo::NodeRepoError,
+        },
     },
 };
 
@@ -133,5 +136,41 @@ impl From<BlobRepoError> for AppError {
 impl From<BlobStoreError> for AppError {
     fn from(error: BlobStoreError) -> Self {
         AppError::Internal(format!("blob store error: {error}"))
+    }
+}
+
+impl From<EdgeRepoError> for AppError {
+    fn from(error: EdgeRepoError) -> Self {
+        AppError::Internal(format!("edge repository error: {error}"))
+    }
+}
+
+impl From<OpsError> for AppError {
+    fn from(error: OpsError) -> Self {
+        match error {
+            // Things the caller referenced that don't exist.
+            OpsError::NodeNotFound(_)
+            | OpsError::FacetNotFound(_)
+            | OpsError::EdgeNotFound(_)
+            | OpsError::EdgeTypeNotFound(_)
+            | OpsError::BundleNotFound(_) => AppError::NotFound(error.to_string()),
+
+            // Malformed requests.
+            OpsError::EmptyBundle | OpsError::InvalidActor(_) => {
+                AppError::BadRequest(error.to_string())
+            }
+
+            // Well-formed but not applicable to the current graph state.
+            OpsError::EdgeTypeNotAllowed { .. }
+            | OpsError::EdgeAlreadyExists { .. }
+            | OpsError::FacetDimensionConflict { .. }
+            | OpsError::WouldCreateCycle { .. }
+            | OpsError::BundleNotApplied(_) => AppError::Unprocessable {
+                message: error.to_string(),
+                details: None,
+            },
+
+            OpsError::Database(_) | OpsError::Serialize(_) => AppError::Internal(error.to_string()),
+        }
     }
 }

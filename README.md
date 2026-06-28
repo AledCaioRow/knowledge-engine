@@ -19,10 +19,18 @@ architecture contract (`ARCHITECTURE_LOCK.md`), and future UI requirements
 
 ## Status
 
-This is milestone 1 — **"Hello Knowledge Engine"** — plus a complete **read API** so a UI
-can now be built against the engine. You can ingest a file (blob stored once by SHA-256, a
-typed/validated/faceted node created, honest extraction), then **retrieve, list, browse by
-route, download bytes, and read the navigation tree** over HTTP.
+This is milestone 1 — **"Hello Knowledge Engine"** — plus a complete **read and write API**
+so a UI can now be built against the engine. You can:
+
+- **Ingest** a file (blob stored once by SHA-256, a typed/validated/faceted node created,
+  honest extraction).
+- **Read**: retrieve, list, browse by route, download bytes, read the navigation tree.
+- **Write**: tag facets, link nodes with edges, and view relationships — all through a
+  transactional **operation-bundle layer** with full **undo** and an audit history.
+
+Every structural change goes through the operation layer (architecture rule 28): it
+validates the whole bundle, applies it in one transaction, and records inverse operations
+so any change can be undone.
 
 ---
 
@@ -33,7 +41,9 @@ Requires a recent Rust toolchain (the crate uses `edition = "2024"`).
 ```bash
 # build, lint, test
 cargo build
-cargo test          # 23 unit tests + 4 HTTP integration tests
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test          # unit tests + HTTP integration tests (read + write)
 
 # run (defaults shown; override via env)
 KNOWLEDGE_ENGINE_BIND=127.0.0.1:8080 \
@@ -152,6 +162,73 @@ the data the keyboard-first Navigator renders.
     { "name": "vault",  "cardinality": "Single", "facets": [ … ] } ] }
 ```
 
+### Relationships — Links View
+
+#### `GET /nodes/{id}/links`
+Every relationship touching a node, split by direction, with neighbour titles — the data a
+Links View renders.
+```jsonc
+{ "node_id": "01KW…",
+  "outgoing": [ { "id": "01KW…", "edge_type": "RELATED", "neighbour_id": "01KX…",
+                  "neighbour_title": "paper", "metadata": {}, "created_at": "…" } ],
+  "incoming": [ … ] }
+```
+
+#### `POST /nodes/{id}/edges`
+Create an edge from this node. Validated against the source definition's allowed edge types
+and rejected if it would create a cycle in an acyclic relationship. Returns the bundle
+receipt and the refreshed Links View.
+```bash
+curl -X POST localhost:8080/nodes/$A/edges \
+  -H 'content-type: application/json' \
+  -d '{ "to_node_id": "'$B'", "edge_type": "RELATED", "metadata": {} }'
+```
+
+### Facet tagging
+
+#### `POST /nodes/{id}/facets`
+Tag a node with a facet — by `facet_id`, or by `dimension` + `value`. Returns the bundle
+receipt and the node's facets after the change.
+```bash
+curl -X POST localhost:8080/nodes/$ID/facets \
+  -H 'content-type: application/json' \
+  -d '{ "dimension": "topic", "value": "retrieval" }'
+```
+
+#### `DELETE /nodes/{id}/facets/{facet_id}`
+Remove a facet from a node.
+
+### Operation bundles (canonical mutation + undo)
+
+All mutations above are convenience wrappers over this layer. A client (including an
+AI/MCP client) may also submit bundles directly.
+
+#### `POST /operations`
+Apply a validated bundle in one transaction.
+```jsonc
+// request
+{ "actor": "user",                          // system | user | ai
+  "operations": [
+    { "op": "add_facet",   "node_id": "…", "facet_id": "facet_topic_data" },
+    { "op": "create_edge", "from_node_id": "…", "to_node_id": "…",
+      "edge_type": "RELATED", "metadata": {} } ] }
+// response (receipt)
+{ "bundle_id": "01KW…", "status": "applied", "risk_level": "normal",
+  "actor": "user", "operation_count": 2, "applied_changes": 2 }
+```
+Operation kinds: `add_facet`, `remove_facet`, `create_edge`, `delete_edge`. Idempotent
+no-ops (e.g. adding a facet already present) are not counted in `applied_changes` and have
+no inverse. A single invalid operation rolls back the whole bundle.
+
+#### `POST /operations/{id}/undo`
+Replay a bundle's inverse operations and mark it `reverted`.
+
+#### `GET /operations`
+Recent bundle history (for an undo stack / audit view).
+
+Errors use the same envelope; e.g. a disallowed edge type or a cycle returns `422`, a
+missing node `404`, an empty bundle `400`.
+
 ---
 
 ## Building a UI against this
@@ -163,11 +240,15 @@ A minimal client flow:
    selected route.
 3. `GET /nodes/{id}` → render the detail panel (node + facets).
 4. `GET /nodes/{id}/content` → inline preview / download original bytes.
-5. `POST /ingest` → add a file; show `extraction_status` honestly (a `pdf` ingests fine as
+5. `GET /nodes/{id}/links` → render the Links View around the selected node.
+6. `POST /ingest` → add a file; show `extraction_status` honestly (a `pdf` ingests fine as
    `Unsupported` — it is a valid, stored node, just not yet text-extractable).
+7. `POST /nodes/{id}/facets`, `POST /nodes/{id}/edges`, `POST /operations` → mutate the
+   graph; keep the returned `bundle_id` so a global **Undo** can call
+   `POST /operations/{id}/undo`.
 
-A concrete design for that interface lives in the project's UI design notes; the read API
-above provides everything it needs.
+A concrete design for that interface lives in the project's UI design notes; the read and
+write APIs above provide everything it needs.
 
 ---
 
@@ -177,17 +258,19 @@ above provides everything it needs.
 src/
   model/       pure data types (no IO)
   engine/      pure domain logic — definition inheritance, metadata validation
-  storage/     SQLite repositories + content-addressed blob store
-  api/         axum HTTP surface (health, ingest, nodes, definitions, navigator)
-  ops/         operation-bundle / undo layer (planned)
+  storage/     SQLite repositories (blob, definition, node, facet, edge) + blob store
+  ops/         operation-bundle layer — validate, apply-in-transaction, undo, audit
+  api/         axum HTTP surface (health, ingest, nodes, edges, definitions,
+               navigator, operations)
 migrations/    schema + seed data
 docs/          vision, architecture contract, UI requirements
-tests/         end-to-end HTTP tests over the real migration
+tests/         end-to-end HTTP tests over the real migration (read + write)
 ```
 
-Layering is one-directional: `api → engine` (pure) and `api → storage → model`. The pure
-layers are unit-tested in isolation; `tests/read_api.rs` exercises the real router + real
-migration end-to-end.
+Layering is one-directional: `api → ops`/`engine` (pure logic) and `api → storage → model`.
+All structural mutations flow through `ops`, the single writer for facets and edges. The
+pure layers are unit-tested in isolation; `tests/read_api.rs` and `tests/write_api.rs`
+exercise the real router + real migration end-to-end.
 
 ---
 

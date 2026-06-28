@@ -205,24 +205,24 @@ fn validate_field_value(
     }
 
     if let Some(number) = value.as_f64() {
-        if let Some(minimum) = field_definition.minimum {
-            if number < minimum {
-                report.hard(
-                    field_name,
-                    "below_minimum",
-                    format!("{field_name} must be at least {minimum}"),
-                );
-            }
+        if let Some(minimum) = field_definition.minimum
+            && number < minimum
+        {
+            report.hard(
+                field_name,
+                "below_minimum",
+                format!("{field_name} must be at least {minimum}"),
+            );
         }
 
-        if let Some(maximum) = field_definition.maximum {
-            if number > maximum {
-                report.hard(
-                    field_name,
-                    "above_maximum",
-                    format!("{field_name} must be at most {maximum}"),
-                );
-            }
+        if let Some(maximum) = field_definition.maximum
+            && number > maximum
+        {
+            report.hard(
+                field_name,
+                "above_maximum",
+                format!("{field_name} must be at most {maximum}"),
+            );
         }
     }
 }

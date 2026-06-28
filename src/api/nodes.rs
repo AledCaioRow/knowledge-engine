@@ -11,6 +11,7 @@ use crate::{
     api::state::AppState,
     error::AppError,
     model::{facet::Facet, node::Node},
+    ops::{self, BundleReceipt, Operation},
     storage::repositories::{facet_repo::FacetRepository, node_repo::NodeRepository},
 };
 
@@ -141,4 +142,89 @@ fn sanitize_filename(title: &str) -> String {
         .chars()
         .map(|c| if c.is_control() || c == '"' { '_' } else { c })
         .collect()
+}
+
+fn default_actor() -> String {
+    "user".to_string()
+}
+
+/// Identify a facet either directly by id, or by its (dimension, value) pair.
+#[derive(Debug, Deserialize)]
+pub struct AssignFacetRequest {
+    pub facet_id: Option<String>,
+    pub dimension: Option<String>,
+    pub value: Option<String>,
+    #[serde(default = "default_actor")]
+    pub actor: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FacetMutationResponse {
+    pub receipt: BundleReceipt,
+    pub facets: Vec<Facet>,
+}
+
+async fn resolve_facet_id(
+    facet_repo: &FacetRepository,
+    request: &AssignFacetRequest,
+) -> Result<String, AppError> {
+    if let Some(facet_id) = &request.facet_id {
+        return Ok(facet_id.clone());
+    }
+
+    match (&request.dimension, &request.value) {
+        (Some(dimension), Some(value)) => facet_repo
+            .get_facet_by_dimension_value(dimension, value)
+            .await?
+            .map(|facet| facet.id)
+            .ok_or_else(|| AppError::not_found(format!("facet not found: {dimension}:{value}"))),
+        _ => Err(AppError::BadRequest(
+            "provide either 'facet_id', or both 'dimension' and 'value'".to_string(),
+        )),
+    }
+}
+
+/// POST /nodes/:id/facets — tag a node with a facet (via the operation layer, so it is
+/// validated, undoable, and audited). Returns the node's facets after the change.
+pub async fn add_facet(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(request): Json<AssignFacetRequest>,
+) -> Result<Json<FacetMutationResponse>, AppError> {
+    let facet_repo = FacetRepository::new(state.db_pool.clone());
+    let facet_id = resolve_facet_id(&facet_repo, &request).await?;
+
+    let receipt = ops::apply_operation_bundle(
+        &state.db_pool,
+        &request.actor,
+        vec![Operation::AddFacet {
+            node_id: id.clone(),
+            facet_id,
+        }],
+    )
+    .await?;
+
+    let facets = facet_repo.list_node_facets(&id).await?;
+    Ok(Json(FacetMutationResponse { receipt, facets }))
+}
+
+/// DELETE /nodes/:id/facets/:facet_id — remove a facet from a node (via the operation
+/// layer). Returns the node's facets after the change.
+pub async fn remove_facet(
+    State(state): State<AppState>,
+    Path((id, facet_id)): Path<(String, String)>,
+) -> Result<Json<FacetMutationResponse>, AppError> {
+    let receipt = ops::apply_operation_bundle(
+        &state.db_pool,
+        "user",
+        vec![Operation::RemoveFacet {
+            node_id: id.clone(),
+            facet_id,
+        }],
+    )
+    .await?;
+
+    let facet_repo = FacetRepository::new(state.db_pool.clone());
+    let facets = facet_repo.list_node_facets(&id).await?;
+    Ok(Json(FacetMutationResponse { receipt, facets }))
 }
